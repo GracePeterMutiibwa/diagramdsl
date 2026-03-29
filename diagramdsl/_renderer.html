@@ -1,0 +1,1270 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"/></head>
+<body>
+<canvas id="diagram-canvas"></canvas>
+<script>
+'use strict';
+
+/* ────────────────────────────────────────────────────────────────────
+   DiagramDSL
+   A step-based diagram renderer designed for AI agents.
+   All keys are strictly camelCase. Numbers are in canvas units (px).
+
+   STEP SCHEMA
+   ───────────
+   {
+     "<stepId>": {
+       "node": "<shapeType>",        // required for node steps
+       "label": "<string>",          // optional display text
+       "attributes": {               // optional visual overrides
+         "background": "<color>",
+         "color":      "<color>",    // text color
+         "borderColor":"<color>",
+         "borderWidth": <number>,
+         "opacity":     <0..1>
+       },
+       "specifics": {                // shape-specific sizing
+         "width":  <number>,
+         "height": <number>,
+         "radius": <number>          // circle / pill only
+       },
+       "connect": {                  // optional — draw edge from another step
+         "from":        "<stepId>",
+         "direction":   "right|left|down|up",
+         "label":       "<string>",
+         "angle":       <degrees>,   // bend angle for the edge (0 = straight)
+         "strokeWidth": <number>,    // edge line width (default 1.5)
+         "strokeColor": "<color>",   // edge color override
+         "dashed":      <boolean>    // dashed line
+       }
+     },
+     "<stepId>": {
+       "edge": true,                 // standalone edge step
+       "from":        "<stepId>",
+       "to":          "<stepId>",
+       "direction":   "right|left|down|up",
+       "label":       "<string>",
+       "angle":       <degrees>,
+       "strokeWidth": <number>,
+       "strokeColor": "<color>",
+       "dashed":      <boolean>
+     }
+   }
+
+   SUPPORTED SHAPES
+   ────────────────
+   circle · box · rectangle · square · diamond · cylinder · pill ·
+   hexagon · parallelogram · triangle · cloud · stadium
+
+   DIRECTIONS
+   ──────────
+   right · left · down · up
+
+   COLOR VALUES
+   ────────────
+   Any valid CSS color string: "#fff", "rgba(0,0,0,0.5)", "tomato", etc.
+   ─────────────────────────────────────────────────────────────────── */
+
+class DiagramDSL {
+
+  // ── Schema constants (single source of truth) ──────────────────────
+
+  static SHAPES = [
+    'circle', 'box', 'rectangle', 'square', 'diamond',
+    'cylinder', 'pill', 'hexagon', 'parallelogram',
+    'triangle', 'cloud', 'stadium',
+  ];
+
+  static DIRECTIONS = ['right', 'left', 'down', 'up'];
+
+  static REQUIRED_NODE_KEYS  = ['node'];
+  static ALLOWED_NODE_KEYS   = ['node', 'label', 'attributes', 'specifics', 'connect'];
+  static ALLOWED_ATTR_KEYS   = ['background', 'color', 'borderColor', 'borderWidth', 'opacity'];
+  static ALLOWED_SPEC_KEYS   = ['width', 'height', 'radius'];
+  static ALLOWED_CONNECT_KEYS= ['from', 'direction', 'label', 'angle', 'strokeWidth', 'strokeColor', 'dashed'];
+  static ALLOWED_EDGE_KEYS   = ['edge', 'from', 'to', 'direction', 'label', 'angle', 'strokeWidth', 'strokeColor', 'dashed'];
+
+  // ── Sizing defaults ────────────────────────────────────────────────
+
+  static SIZE = {
+    circle:       { radius: 38 },
+    box:          { width: 140, height: 44 },
+    rectangle:    { width: 160, height: 64 },
+    square:       { width: 80,  height: 80 },
+    diamond:      { width: 140, height: 70 },
+    cylinder:     { width: 120, height: 60 },
+    pill:         { width: 140, height: 44, radius: 22 },
+    hexagon:      { width: 120, height: 60 },
+    parallelogram:{ width: 140, height: 50 },
+    triangle:     { width: 100, height: 80 },
+    cloud:        { width: 140, height: 80 },
+    stadium:      { width: 140, height: 50 },
+  };
+
+  static SPACING = 72;   // gap between nodes
+  static PADDING = 80;   // virtual canvas padding around the diagram
+
+  // ── Default colors ─────────────────────────────────────────────────
+
+  static COLOR = {
+    nodeFill:    '#ffffff',
+    nodeStroke:  '#c5c9db',
+    nodeText:    '#1a1f2e',
+    edgeStroke:  '#9ca3af',
+    edgeLabel:   '#6b7280',
+    labelBg:     'rgba(240,242,245,0.95)',
+    idBadge:     'rgba(107,114,128,0)',   // transparent — badges hidden
+  };
+
+  // ═══════════════════════════════════════════════════════════════════
+  // PUBLIC — validate
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Validate a steps object before rendering.
+   * Returns { ok: boolean, errors: string[] }.
+   * Strict camelCase key enforcement.
+   *
+   * @param  {object} steps
+   * @returns {{ ok: boolean, errors: string[] }}
+   */
+  validate(steps) {
+    const errors = [];
+
+    if (!steps || typeof steps !== 'object' || Array.isArray(steps)) {
+      return { ok: false, errors: ['Steps must be a plain object { "1": {...}, "2": {...} }'] };
+    }
+
+    const ids = Object.keys(steps);
+
+    for (const id of ids) {
+      const step = steps[id];
+      const ctx  = `Step "${id}"`;
+
+      if (typeof step !== 'object' || Array.isArray(step)) {
+        errors.push(`${ctx}: must be a plain object`); continue;
+      }
+
+      // ── Edge step ──
+      if (step.edge === true) {
+        const badKeys = Object.keys(step).filter(k => !DiagramDSL.ALLOWED_EDGE_KEYS.includes(k));
+        if (badKeys.length) errors.push(`${ctx}: unknown edge keys: ${badKeys.join(', ')}`);
+        if (!step.from) errors.push(`${ctx}: edge step requires "from"`);
+        if (!step.to)   errors.push(`${ctx}: edge step requires "to"`);
+        if (step.direction && !DiagramDSL.DIRECTIONS.includes(step.direction))
+          errors.push(`${ctx}: invalid direction "${step.direction}". Must be one of: ${DiagramDSL.DIRECTIONS.join(', ')}`);
+        if (step.angle !== undefined && typeof step.angle !== 'number')
+          errors.push(`${ctx}: "angle" must be a number (degrees)`);
+        continue;
+      }
+
+      // ── Node step ──
+      const badKeys = Object.keys(step).filter(k => !DiagramDSL.ALLOWED_NODE_KEYS.includes(k));
+      if (badKeys.length) errors.push(`${ctx}: unknown keys: ${badKeys.join(', ')}. Allowed: ${DiagramDSL.ALLOWED_NODE_KEYS.join(', ')}`);
+
+      if (!step.node) {
+        errors.push(`${ctx}: missing required key "node"`); continue;
+      }
+      if (!DiagramDSL.SHAPES.includes(step.node)) {
+        errors.push(`${ctx}: unknown shape "${step.node}". Supported: ${DiagramDSL.SHAPES.join(', ')}`);
+      }
+
+      // attributes
+      if (step.attributes !== undefined) {
+        if (typeof step.attributes !== 'object')
+          errors.push(`${ctx}.attributes: must be an object`);
+        else {
+          const badA = Object.keys(step.attributes).filter(k => !DiagramDSL.ALLOWED_ATTR_KEYS.includes(k));
+          if (badA.length) errors.push(`${ctx}.attributes: unknown keys: ${badA.join(', ')}. Allowed: ${DiagramDSL.ALLOWED_ATTR_KEYS.join(', ')}`);
+          if (step.attributes.opacity !== undefined) {
+            const op = step.attributes.opacity;
+            if (typeof op !== 'number' || op < 0 || op > 1)
+              errors.push(`${ctx}.attributes.opacity: must be a number between 0 and 1`);
+          }
+        }
+      }
+
+      // specifics
+      if (step.specifics !== undefined) {
+        if (typeof step.specifics !== 'object')
+          errors.push(`${ctx}.specifics: must be an object`);
+        else {
+          const badS = Object.keys(step.specifics).filter(k => !DiagramDSL.ALLOWED_SPEC_KEYS.includes(k));
+          if (badS.length) errors.push(`${ctx}.specifics: unknown keys: ${badS.join(', ')}. Allowed: ${DiagramDSL.ALLOWED_SPEC_KEYS.join(', ')}`);
+          for (const k of ['width', 'height', 'radius']) {
+            if (step.specifics[k] !== undefined && typeof step.specifics[k] !== 'number')
+              errors.push(`${ctx}.specifics.${k}: must be a number`);
+          }
+        }
+      }
+
+      // connect
+      if (step.connect !== undefined) {
+        const c    = step.connect;
+        const badC = Object.keys(c).filter(k => !DiagramDSL.ALLOWED_CONNECT_KEYS.includes(k));
+        if (badC.length) errors.push(`${ctx}.connect: unknown keys: ${badC.join(', ')}. Allowed: ${DiagramDSL.ALLOWED_CONNECT_KEYS.join(', ')}`);
+        if (!c.from) errors.push(`${ctx}.connect: "from" is required`);
+        if (c.from && !ids.includes(c.from)) errors.push(`${ctx}.connect.from: step "${c.from}" does not exist`);
+        if (!c.direction) errors.push(`${ctx}.connect: "direction" is required`);
+        else if (!DiagramDSL.DIRECTIONS.includes(c.direction))
+          errors.push(`${ctx}.connect.direction: invalid "${c.direction}". Must be: ${DiagramDSL.DIRECTIONS.join(', ')}`);
+        if (c.angle !== undefined && typeof c.angle !== 'number')
+          errors.push(`${ctx}.connect.angle: must be a number (degrees)`);
+        if (c.strokeWidth !== undefined && typeof c.strokeWidth !== 'number')
+          errors.push(`${ctx}.connect.strokeWidth: must be a number`);
+      }
+    }
+
+    // Cross-reference: edge steps reference existing ids
+    for (const id of ids) {
+      const step = steps[id];
+      if (step.edge !== true) continue;
+      if (step.from && !ids.includes(step.from))
+        errors.push(`Step "${id}": "from" references unknown step "${step.from}"`);
+      if (step.to && !ids.includes(step.to))
+        errors.push(`Step "${id}": "to" references unknown step "${step.to}"`);
+    }
+
+    return { ok: errors.length === 0, errors };
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // PUBLIC — render
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Render steps onto a canvas element.
+   * Runs validate() first — throws if invalid.
+   * Canvas auto-expands in all directions; origin is virtual (0,0)
+   * and all nodes are translated so none are clipped.
+   *
+   * @param  {HTMLCanvasElement} canvas
+   * @param  {object}            steps
+   * @returns {{ state: object }}   state map: { [id]: { x,y,w,h,cx,cy } }
+   */
+  render(canvas, steps) {
+    const validation = this.validate(steps);
+    if (!validation.ok) {
+      throw new Error('Validation failed:\n' + validation.errors.join('\n'));
+    }
+
+    const ordered  = DiagramDSL._sortedSteps(steps);
+    const rawState = {};   // id → { x, y, w, h, cx, cy, _step }
+    const edges    = [];   // all edge specs, drawn after nodes
+
+    // ── Pass 1: compute raw positions (origin = 0,0 virtual) ─────────
+
+    let autoX = 0, autoY = 0, rowMaxH = 0;
+
+    for (const [id, step] of ordered) {
+      if (step.edge === true) {
+        edges.push({ id, ...step }); continue;
+      }
+
+      const geom = DiagramDSL._nodeGeometry(step);
+
+      let pos;
+      if (step.connect?.from) {
+        const anchor = rawState[step.connect.from];
+        if (!anchor) throw new Error(`connect.from "${step.connect.from}" must appear before step "${id}"`);
+        pos = DiagramDSL._placeRelative(anchor, geom, step.connect.direction);
+        // Register the inline edge
+        edges.push({
+          id:        `__edge_${id}`,
+          edge:      true,
+          from:      step.connect.from,
+          to:        id,
+          direction: step.connect.direction,
+          label:     step.connect.label       || '',
+          angle:     step.connect.angle,
+          strokeWidth: step.connect.strokeWidth,
+          strokeColor: step.connect.strokeColor,
+          dashed:    step.connect.dashed,
+          _inline:   true,
+        });
+      } else {
+        // Auto-place left-to-right
+        pos = { x: autoX, y: autoY };
+        autoX   += geom.w + DiagramDSL.SPACING;
+        rowMaxH  = Math.max(rowMaxH, geom.h);
+      }
+
+      rawState[id] = {
+        x: pos.x, y: pos.y, w: geom.w, h: geom.h,
+        cx: pos.x + geom.w / 2,
+        cy: pos.y + geom.h / 2,
+        _step: step,
+      };
+    }
+
+    // ── Compute bounding box and shift so minX/minY = PADDING ────────
+
+    const P = DiagramDSL.PADDING;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const s of Object.values(rawState)) {
+      minX = Math.min(minX, s.x);
+      minY = Math.min(minY, s.y);
+      maxX = Math.max(maxX, s.x + s.w);
+      maxY = Math.max(maxY, s.y + s.h);
+    }
+
+    const shiftX = P - minX;
+    const shiftY = P - minY;
+
+    // Apply shift — ensures nothing is clipped even if nodes go negative
+    const state = {};
+    for (const [id, s] of Object.entries(rawState)) {
+      state[id] = {
+        x:  s.x  + shiftX,
+        y:  s.y  + shiftY,
+        w:  s.w,
+        h:  s.h,
+        cx: s.cx + shiftX,
+        cy: s.cy + shiftY,
+        _step: s._step,
+      };
+    }
+
+    // ── Size canvas to fit ────────────────────────────────────────────
+
+    const canvasW = (maxX - minX) + P * 2;
+    const canvasH = (maxY - minY) + P * 2;
+
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width        = canvasW * dpr;
+    canvas.height       = canvasH * dpr;
+    canvas.style.width  = canvasW + 'px';
+    canvas.style.height = canvasH + 'px';
+
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, canvasW, canvasH);
+
+    // Subtle dot grid
+    DiagramDSL._drawGrid(ctx, canvasW, canvasH);
+
+    // ── Pass 2: edges (under nodes) ───────────────────────────────────
+
+    for (const edge of edges) {
+      const fromS = state[edge.from];
+      const toS   = state[edge.to];
+      if (!fromS || !toS) continue;
+      DiagramDSL._drawEdge(ctx, fromS, toS, edge);
+    }
+
+    // ── Pass 3: nodes ─────────────────────────────────────────────────
+
+    for (const [id, s] of Object.entries(state)) {
+      DiagramDSL._drawNode(ctx, s);
+    }
+
+    // ── Build clean return state (strip internals) ────────────────────
+
+    const cleanState = {};
+    for (const [id, s] of Object.entries(state)) {
+      cleanState[id] = {
+        x: Math.round(s.x), y: Math.round(s.y),
+        w: Math.round(s.w), h: Math.round(s.h),
+        cx: Math.round(s.cx), cy: Math.round(s.cy),
+      };
+    }
+
+    return { state: cleanState };
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // PUBLIC — realize
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Download the current canvas as a PNG with a white background.
+   * @param {HTMLCanvasElement} canvas
+   * @param {string} [filename='diagram.png']
+   */
+  realize(canvas, filename = 'diagram.png') {
+    const off = document.createElement('canvas');
+    off.width = canvas.width; off.height = canvas.height;
+    const ctx = off.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, off.width, off.height);
+    ctx.drawImage(canvas, 0, 0);
+    const a = document.createElement('a');
+    a.download = filename;
+    a.href     = off.toDataURL('image/png');
+    a.click();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // PUBLIC — toDataURL (for agent consumption)
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Return base64 PNG of the canvas (opaque white background).
+   * @param {HTMLCanvasElement} canvas
+   * @returns {string} base64 data URL
+   */
+  toDataURL(canvas) {
+    const off = document.createElement('canvas');
+    off.width = canvas.width; off.height = canvas.height;
+    const ctx = off.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, off.width, off.height);
+    ctx.drawImage(canvas, 0, 0);
+    return off.toDataURL('image/png');
+  }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // PUBLIC — docs
+  // ═══════════════════════════════════════════════════════════════════
+
+  /**
+   * Return documentation for a specific node type, "edge", or "direction".
+   * Called with no argument → returns full schema overview.
+   *
+   * @param  {string} [type]  shape name | "edge" | "direction" | undefined
+   * @returns {object}
+   */
+  docs(type) {
+    if (!type) return this._docsOverview();
+
+    if (type === 'edge') return {
+      description: 'Standalone edge step connecting two nodes.',
+      keys: {
+        edge:        { type: 'boolean', required: true,  value: 'true' },
+        from:        { type: 'string',  required: true,  description: 'Source step id' },
+        to:          { type: 'string',  required: true,  description: 'Target step id' },
+        direction:   { type: 'string',  required: false, values: DiagramDSL.DIRECTIONS },
+        label:       { type: 'string',  required: false },
+        angle:       { type: 'number',  required: false, description: 'Edge bend in degrees (0 = straight)' },
+        strokeWidth: { type: 'number',  required: false, description: 'Line width in px (default 1.5)' },
+        strokeColor: { type: 'string',  required: false, description: 'CSS color for the edge line' },
+        dashed:      { type: 'boolean', required: false, description: 'Render as dashed line' },
+      },
+    };
+
+    if (type === 'direction') return {
+      description: 'Direction values for connect and edge steps.',
+      values: DiagramDSL.DIRECTIONS.map(d => ({ value: d, meaning: {
+        right: 'Exit right-center → enter left-center',
+        left:  'Exit left-center  → enter right-center',
+        down:  'Exit bottom-center → enter top-center',
+        up:    'Exit top-center   → enter bottom-center',
+      }[d] })),
+    };
+
+    if (!DiagramDSL.SHAPES.includes(type)) {
+      return { error: `Unknown type "${type}". Valid types: ${DiagramDSL.SHAPES.join(', ')}, edge, direction` };
+    }
+
+    const size = DiagramDSL.SIZE[type];
+    const hasRadius = ['circle', 'pill'].includes(type);
+
+    return {
+      node:        type,
+      description: DiagramDSL._shapeDescription(type),
+      defaults:    size,
+      attributes: {
+        background:  { type: 'string',  description: 'Fill color (any CSS color)', default: '#ffffff' },
+        color:       { type: 'string',  description: 'Label text color',          default: '#1a1f2e' },
+        borderColor: { type: 'string',  description: 'Stroke color',              default: '#c5c9db' },
+        borderWidth: { type: 'number',  description: 'Stroke width in px',        default: 1.5 },
+        opacity:     { type: 'number',  description: '0 (transparent) to 1 (opaque)', default: 1 },
+      },
+      specifics: {
+        ...(hasRadius ? {
+          radius: { type: 'number', description: 'Radius in px', default: size.radius || size.width / 2 },
+        } : {}),
+        ...(!hasRadius || type === 'pill' ? {
+          width:  { type: 'number', description: 'Width in px',  default: size.width },
+          height: { type: 'number', description: 'Height in px', default: size.height },
+        } : {}),
+      },
+      connect: {
+        description: 'Optional — draws an edge from another node to this one.',
+        keys: {
+          from:        { type: 'string', required: true },
+          direction:   { type: 'string', required: true, values: DiagramDSL.DIRECTIONS },
+          label:       { type: 'string', required: false },
+          angle:       { type: 'number', required: false, description: 'Bend degrees (0 = straight)' },
+          strokeWidth: { type: 'number', required: false },
+          strokeColor: { type: 'string', required: false },
+          dashed:      { type: 'boolean', required: false },
+        },
+      },
+    };
+  }
+
+  /**
+   * Return a concise machine-readable rules summary (for system prompts).
+   * @returns {object}
+   */
+  info() {
+    return {
+      version:     '3',
+      casing:      'camelCase — all keys must be camelCase. No snake_case or PascalCase.',
+      rootFormat:  'Plain object. Keys are step ids (strings or numbers). Values are step objects.',
+      stepTypes:   ['node step', 'edge step'],
+      nodeStep: {
+        requiredKeys: DiagramDSL.REQUIRED_NODE_KEYS,
+        allowedKeys:  DiagramDSL.ALLOWED_NODE_KEYS,
+        shapes:       DiagramDSL.SHAPES,
+      },
+      edgeStep: {
+        trigger:     '"edge": true',
+        requiredKeys: ['edge', 'from', 'to'],
+        allowedKeys:  DiagramDSL.ALLOWED_EDGE_KEYS,
+      },
+      processingOrder: 'Steps processed in ascending numeric order, then alphabetic.',
+      placement: 'Steps without connect are auto-placed left-to-right. Steps with connect are placed relative to their "from" step.',
+      canvasExpansion: 'Canvas auto-expands in all directions. Nodes placed via connect can go up, down, left, or right without clipping.',
+      validation: 'Call validate(steps) before render(). Returns { ok, errors[] }.',
+      directions: DiagramDSL.DIRECTIONS,
+      angleNote:  '"angle" on connect or edge bends the edge curve. 0 = straight bezier. Positive = clockwise bend.',
+    };
+  }
+
+  // ── Private: docs helpers ──────────────────────────────────────────
+
+  _docsOverview() {
+    return {
+      shapes:     DiagramDSL.SHAPES,
+      directions: DiagramDSL.DIRECTIONS,
+      usage:      'Call docs("circle") for circle specifics. docs("edge") for edge steps. docs("direction") for direction values.',
+      info:       'Call info() for machine-readable rules summary.',
+    };
+  }
+
+  static _shapeDescription(type) {
+    return {
+      circle:        'Perfect circle. Use specifics.radius to control size.',
+      box:           'Rounded rectangle. Default shape.',
+      rectangle:     'Rounded rectangle, wider and taller than box.',
+      square:        'Equal-width-and-height rounded box.',
+      diamond:       'Rotated square (decision node). Specify width and height.',
+      cylinder:      'Database / storage shape with elliptical caps.',
+      pill:          'Fully rounded rectangle (capsule). Specify radius for end rounding.',
+      hexagon:       'Six-sided polygon. Specify width and height.',
+      parallelogram: 'Slanted rectangle. Specify width and height.',
+      triangle:      'Upward-pointing triangle. Specify width and height.',
+      cloud:         'Cloud shape with bumpy top. Specify width and height.',
+      stadium:       'Rectangle with semicircular ends. Similar to pill but flat-sided.',
+    }[type] || '';
+  }
+
+  // ── Private: geometry ──────────────────────────────────────────────
+
+  static _nodeGeometry(step) {
+    const type = step.node;
+    const sp   = step.specifics || {};
+    const def  = DiagramDSL.SIZE[type] || DiagramDSL.SIZE.box;
+
+    if (type === 'circle') {
+      const r = sp.radius || def.radius;
+      return { w: r * 2, h: r * 2 };
+    }
+    return {
+      w: sp.width  || def.width  || 140,
+      h: sp.height || def.height || 44,
+    };
+  }
+
+  static _placeRelative(anchor, geom, direction) {
+    const gap = DiagramDSL.SPACING;
+    switch (direction) {
+      case 'right': return { x: anchor.x + anchor.w + gap, y: anchor.cy - geom.h / 2 };
+      case 'left':  return { x: anchor.x - geom.w - gap,  y: anchor.cy - geom.h / 2 };
+      case 'down':  return { x: anchor.cx - geom.w / 2,   y: anchor.y + anchor.h + gap };
+      case 'up':    return { x: anchor.cx - geom.w / 2,   y: anchor.y - geom.h - gap };
+      default:      return { x: anchor.x + anchor.w + gap, y: anchor.cy - geom.h / 2 };
+    }
+  }
+
+  // ── Private: drawing ───────────────────────────────────────────────
+
+  static _drawNode(ctx, s) {
+    const step   = s._step || {};
+    const attrs  = step.attributes || {};
+    const type   = step.node || 'box';
+    const fill   = attrs.background  || DiagramDSL.COLOR.nodeFill;
+    const stroke = attrs.borderColor || DiagramDSL.COLOR.nodeStroke;
+    const tColor = attrs.color       || DiagramDSL.COLOR.nodeText;
+    const lWidth = attrs.borderWidth || 1.5;
+    const opacity= attrs.opacity     !== undefined ? attrs.opacity : 1;
+
+    ctx.save();
+    ctx.globalAlpha = opacity;
+
+    // Drop shadow
+    ctx.shadowColor   = 'rgba(0,0,0,0.07)';
+    ctx.shadowBlur    = 10;
+    ctx.shadowOffsetY = 3;
+
+    DiagramDSL._pathShape(ctx, type, s);
+
+    ctx.fillStyle   = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth   = lWidth;
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.stroke();
+
+    // Label
+    if (step.label) {
+      ctx.fillStyle    = tColor;
+      ctx.font         = '500 12px "IBM Plex Sans", sans-serif';
+      ctx.textAlign    = 'center';
+      ctx.textBaseline = 'middle';
+      DiagramDSL._fillTextEllipsis(ctx, step.label, s.cx, s.cy, s.w - 20);
+    }
+
+    ctx.restore();
+  }
+
+  static _drawEdge(ctx, fromS, toS, edge) {
+    const dir   = edge.direction || 'right';
+    const angle = edge.angle     || 0;        // degrees
+    const lw    = edge.strokeWidth || 1.5;
+    const color = edge.strokeColor || DiagramDSL.COLOR.edgeStroke;
+    const dashed= edge.dashed    || false;
+
+    // Port positions
+    const { x1, y1, x2, y2 } = DiagramDSL._edgePorts(fromS, toS, dir);
+
+    // Bezier control points — base curve + optional angle bend
+    const { cp1x, cp1y, cp2x, cp2y } = DiagramDSL._edgeControlPoints(
+      x1, y1, x2, y2, dir, angle
+    );
+
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth   = lw;
+    if (dashed) ctx.setLineDash([6, 4]);
+
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x2, y2);
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+
+    // Arrowhead
+    DiagramDSL._drawArrow(ctx, cp2x, cp2y, x2, y2, 8, color);
+
+    // Label
+    if (edge.label) {
+      const mx = (cp1x + cp2x) / 2;
+      const my = (cp1y + cp2y) / 2;
+      ctx.font         = '400 10px "IBM Plex Mono", monospace';
+      ctx.textAlign    = 'center';
+      ctx.textBaseline = 'middle';
+      const tw = ctx.measureText(edge.label).width + 10;
+      ctx.fillStyle = DiagramDSL.COLOR.labelBg;
+      ctx.fillRect(mx - tw / 2, my - 8, tw, 16);
+      ctx.fillStyle = DiagramDSL.COLOR.edgeLabel;
+      ctx.fillText(edge.label, mx, my);
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Compute exit/entry port (x,y) for an edge given direction.
+   * Exits from the edge face of fromS, enters the opposite face of toS.
+   */
+  static _edgePorts(fromS, toS, direction) {
+    switch (direction) {
+      case 'right': return { x1: fromS.x + fromS.w, y1: fromS.cy, x2: toS.x,           y2: toS.cy };
+      case 'left':  return { x1: fromS.x,           y1: fromS.cy, x2: toS.x + toS.w,   y2: toS.cy };
+      case 'down':  return { x1: fromS.cx, y1: fromS.y + fromS.h, x2: toS.cx,           y2: toS.y  };
+      case 'up':    return { x1: fromS.cx, y1: fromS.y,           x2: toS.cx,           y2: toS.y + toS.h };
+      default:      return { x1: fromS.x + fromS.w, y1: fromS.cy, x2: toS.x,           y2: toS.cy };
+    }
+  }
+
+  /**
+   * Compute bezier control points.
+   * angle (degrees) rotates the outgoing tangent direction,
+   * creating a bent/angled edge.
+   */
+  static _edgeControlPoints(x1, y1, x2, y2, direction, angleDeg) {
+    const isHoriz = direction === 'right' || direction === 'left';
+    const dist    = Math.hypot(x2 - x1, y2 - y1);
+    const bend    = dist * 0.42;
+
+    // Base tangent direction (unit vector along primary axis)
+    let tx = isHoriz ? (direction === 'right' ?  1 : -1) : 0;
+    let ty = isHoriz ? 0 : (direction === 'down' ?  1 : -1);
+
+    // Rotate tangent by angle
+    if (angleDeg !== 0) {
+      const rad = (angleDeg * Math.PI) / 180;
+      const cos = Math.cos(rad), sin = Math.sin(rad);
+      const rx = tx * cos - ty * sin;
+      const ry = tx * sin + ty * cos;
+      tx = rx; ty = ry;
+    }
+
+    return {
+      cp1x: x1 + tx * bend,
+      cp1y: y1 + ty * bend,
+      cp2x: x2 - tx * bend,
+      cp2y: y2 - ty * bend,
+    };
+  }
+
+  static _drawArrow(ctx, fromX, fromY, toX, toY, size, color) {
+    const angle = Math.atan2(toY - fromY, toX - fromX);
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.translate(toX, toY);
+    ctx.rotate(angle);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-size, -size / 2.2);
+    ctx.lineTo(-size,  size / 2.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ── Private: shape paths ───────────────────────────────────────────
+
+  static _pathShape(ctx, type, s) {
+    const { x, y, w, h, cx, cy } = s;
+    switch (type) {
+      case 'circle':
+        ctx.beginPath();
+        ctx.arc(cx, cy, w / 2, 0, Math.PI * 2);
+        break;
+
+      case 'diamond':
+        ctx.beginPath();
+        ctx.moveTo(cx,      y);
+        ctx.lineTo(x + w,   cy);
+        ctx.lineTo(cx,      y + h);
+        ctx.lineTo(x,       cy);
+        ctx.closePath();
+        break;
+
+      case 'cylinder': {
+        const ry = Math.min(h * 0.18, 12);
+        ctx.beginPath();
+        ctx.moveTo(x, y + ry);
+        ctx.lineTo(x, y + h - ry);
+        ctx.ellipse(cx, y + h - ry, w / 2, ry, 0, Math.PI, 0);
+        ctx.lineTo(x + w, y + ry);
+        ctx.ellipse(cx, y + ry, w / 2, ry, 0, 0, Math.PI);
+        ctx.closePath();
+        break;
+      }
+
+      case 'pill':
+      case 'stadium': {
+        const r = Math.min(w, h) / 2;
+        DiagramDSL._pathRoundRect(ctx, x, y, w, h, r);
+        break;
+      }
+
+      case 'hexagon': {
+        const hw = w / 2, hh = h / 2, inset = w * 0.22;
+        ctx.beginPath();
+        ctx.moveTo(x + inset,     y);
+        ctx.lineTo(x + w - inset, y);
+        ctx.lineTo(x + w,         cy);
+        ctx.lineTo(x + w - inset, y + h);
+        ctx.lineTo(x + inset,     y + h);
+        ctx.lineTo(x,             cy);
+        ctx.closePath();
+        break;
+      }
+
+      case 'parallelogram': {
+        const skew = w * 0.18;
+        ctx.beginPath();
+        ctx.moveTo(x + skew, y);
+        ctx.lineTo(x + w,    y);
+        ctx.lineTo(x + w - skew, y + h);
+        ctx.lineTo(x,        y + h);
+        ctx.closePath();
+        break;
+      }
+
+      case 'triangle':
+        ctx.beginPath();
+        ctx.moveTo(cx,    y);
+        ctx.lineTo(x + w, y + h);
+        ctx.lineTo(x,     y + h);
+        ctx.closePath();
+        break;
+
+      case 'cloud':
+        DiagramDSL._pathCloud(ctx, x, y, w, h);
+        break;
+
+      default: // box / rectangle / square
+        DiagramDSL._pathRoundRect(ctx, x, y, w, h, 7);
+    }
+  }
+
+  static _pathRoundRect(ctx, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y,     x + w, y + r,     r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x,     y + h, x,     y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x,     y,     x + r, y,         r);
+    ctx.closePath();
+  }
+
+  static _pathCloud(ctx, x, y, w, h) {
+    // Simplified cloud: a series of arcs along the top, flat bottom
+    const unit = w / 10;
+    ctx.beginPath();
+    ctx.arc(x + 3.5 * unit, y + h * 0.55, 2.0 * unit, Math.PI, Math.PI * 1.7);
+    ctx.arc(x + 5.0 * unit, y + h * 0.30, 2.2 * unit, Math.PI * 1.2, Math.PI * 1.9);
+    ctx.arc(x + 7.0 * unit, y + h * 0.40, 1.8 * unit, Math.PI * 1.5, Math.PI * 0.1);
+    ctx.arc(x + 8.5 * unit, y + h * 0.65, 1.5 * unit, Math.PI * 1.8, Math.PI * 0.5);
+    ctx.lineTo(x + 1.5 * unit, y + h * 0.85);
+    ctx.arc(x + 1.8 * unit, y + h * 0.65, 1.8 * unit, Math.PI * 0.6, Math.PI);
+    ctx.closePath();
+  }
+
+  // ── Private: dot grid ──────────────────────────────────────────────
+
+  static _drawGrid(ctx, W, H) {
+    const step = 24;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.055)';
+    for (let x = 0; x < W; x += step) {
+      for (let y = 0; y < H; y += step) {
+        ctx.beginPath();
+        ctx.arc(x, y, 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ── Private: text ──────────────────────────────────────────────────
+
+  static _fillTextEllipsis(ctx, text, x, y, maxWidth) {
+    if (ctx.measureText(text).width <= maxWidth) { ctx.fillText(text, x, y); return; }
+    let t = text;
+    while (t.length > 1 && ctx.measureText(t + '…').width > maxWidth) t = t.slice(0, -1);
+    ctx.fillText(t + '…', x, y);
+  }
+
+  // ── Private: ordering ─────────────────────────────────────────────
+
+  static _sortedSteps(steps) {
+    return Object.entries(steps).sort(([a], [b]) => {
+      const na = Number(a), nb = Number(b);
+      if (!isNaN(na) && !isNaN(nb)) return na - nb;
+      return a.localeCompare(b);
+    });
+  }
+}
+
+
+/* ────────────────────────────────────────────────────────────────────
+   DiagramEditor
+   Self-contained UI shell for DiagramDSL.
+   Mounts itself into any container. Accepts a DiagramDSL instance.
+
+   new DiagramEditor(dsl, { container, visible })
+
+   API:
+     editor.run(stepsObject)  — render steps programmatically
+     editor.realize()         — download PNG
+     editor.setVisible(bool)  — show / hide (stealth mode)
+     editor.getDataURL()      — return base64 PNG
+   ─────────────────────────────────────────────────────────────────── */
+
+class DiagramEditor {
+
+  /**
+   * @param {DiagramDSL} dsl           A DiagramDSL instance
+   * @param {object}     [opts]
+   * @param {HTMLElement}[opts.container]  Mount target (default: document.body)
+   * @param {boolean}    [opts.visible]   false = stealth mode (default: true)
+   */
+  constructor(dsl, opts = {}) {
+    this._dsl       = dsl;
+    this._visible   = opts.visible !== false;
+    this._container = opts.container || document.body;
+    this._canvas    = null;
+    this._state     = {};
+
+    this._injectStyles();
+    this._mount();
+    if (!this._visible) this._root.style.display = 'none';
+  }
+
+  // ── Public API ─────────────────────────────────────────────────────
+
+  /** Render steps and update the editor UI. */
+  run(steps) {
+    const textarea = this._root.querySelector('.de-input');
+    if (textarea && typeof steps === 'object') {
+      textarea.value = JSON.stringify(steps, null, 2);
+    }
+    this._execute(typeof steps === 'string' ? JSON.parse(steps) : steps);
+  }
+
+  /** Download the current canvas as PNG. */
+  realize(filename = 'diagram.png') {
+    this._dsl.realize(this._canvas, filename);
+  }
+
+  /** Return base64 PNG of the current canvas. */
+  getDataURL() {
+    return this._dsl.toDataURL(this._canvas);
+  }
+
+  /** Show or hide the editor (stealth = hidden but still rendering). */
+  setVisible(visible) {
+    this._visible = visible;
+    this._root.style.display = visible ? 'flex' : 'none';
+  }
+
+  // ── Private: execute ───────────────────────────────────────────────
+
+  _execute(steps) {
+    const errorEl  = this._root.querySelector('.de-error');
+    const statusEl = this._root.querySelector('.de-status');
+    const stateEl  = this._root.querySelector('.de-state-list');
+    const sizeEl   = this._root.querySelector('.de-canvas-size');
+
+    // Validate first
+    const validation = this._dsl.validate(steps);
+    if (!validation.ok) {
+      errorEl.textContent = validation.errors.join('\n');
+      errorEl.classList.add('de-error--visible');
+      statusEl.textContent  = 'error';
+      statusEl.className    = 'de-status de-status--error';
+      return;
+    }
+
+    let result;
+    try {
+      result = this._dsl.render(this._canvas, steps);
+    } catch (e) {
+      errorEl.textContent = e.message;
+      errorEl.classList.add('de-error--visible');
+      statusEl.textContent = 'error';
+      statusEl.className   = 'de-status de-status--error';
+      return;
+    }
+
+    errorEl.classList.remove('de-error--visible');
+    statusEl.textContent = 'ok';
+    statusEl.className   = 'de-status de-status--ok';
+    this._state = result.state;
+
+    const w = Math.round(this._canvas.width  / (window.devicePixelRatio || 1));
+    const h = Math.round(this._canvas.height / (window.devicePixelRatio || 1));
+    sizeEl.textContent = `${w} × ${h}`;
+
+    // Render state cards
+    stateEl.innerHTML = Object.entries(result.state).map(([id, s]) => `
+      <div class="de-card">
+        <div class="de-card-head">
+          <span class="de-card-id">${id}</span>
+          <span class="de-card-dims">${s.w}×${s.h}</span>
+        </div>
+        <div class="de-card-body">
+          <span class="de-kv">x <b>${s.x}</b></span>
+          <span class="de-kv">y <b>${s.y}</b></span>
+          <span class="de-kv">cx <b>${s.cx}</b></span>
+          <span class="de-kv">cy <b>${s.cy}</b></span>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // ── Private: mount ─────────────────────────────────────────────────
+
+  _mount() {
+    this._root = document.createElement('div');
+    this._root.className = 'de-root';
+    this._root.innerHTML = `
+      <header class="de-header">
+        <div class="de-logo">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+            <rect x="1" y="1" width="6" height="5" rx="1.5" stroke="#e37502" stroke-width="1.4"/>
+            <rect x="9" y="1" width="6" height="5" rx="1.5" stroke="#e37502" stroke-width="1.4"/>
+            <rect x="5" y="10" width="6" height="5" rx="1.5" stroke="#e37502" stroke-width="1.4"/>
+            <line x1="4" y1="6" x2="8" y2="10" stroke="#e37502" stroke-width="1.2" stroke-opacity="0.55"/>
+            <line x1="12" y1="6" x2="8" y2="10" stroke="#e37502" stroke-width="1.2" stroke-opacity="0.55"/>
+          </svg>
+          DiagramDSL <span class="de-version">v3</span>
+        </div>
+        <div class="de-hdivider"></div>
+        <span class="de-hint">step-based · AI-ready</span>
+        <div class="de-spacer"></div>
+        <span class="de-status de-status--ok" >ready</span>
+      </header>
+
+      <div class="de-workspace">
+
+        <div class="de-editor-pane">
+          <div class="de-pane-label">Steps JSON</div>
+          <textarea class="de-input" spellcheck="false"></textarea>
+          <div class="de-error"></div>
+          <div class="de-editor-footer">
+            <button class="de-btn de-btn--primary de-run">▶ Run</button>
+            <button class="de-btn de-clear">Clear</button>
+            <div class="de-spacer"></div>
+            <button class="de-btn de-realize">↓ realize</button>
+          </div>
+        </div>
+
+        <div class="de-canvas-pane">
+          <div class="de-canvas-bar">
+            <span class="de-bar-label">canvas</span>
+            <div class="de-spacer"></div>
+            <span class="de-canvas-size"></span>
+          </div>
+          <div class="de-canvas-scroll">
+            <canvas class="de-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="de-response-pane">
+          <div class="de-pane-label">State</div>
+          <div class="de-state-list de-scroll">
+            <div class="de-empty">Run steps to see node positions.</div>
+          </div>
+        </div>
+
+      </div>
+    `;
+
+    this._canvas = this._root.querySelector('.de-canvas');
+    this._container.appendChild(this._root);
+
+    // Wire buttons
+    this._root.querySelector('.de-run').addEventListener('click', () => {
+      try { this._execute(JSON.parse(this._root.querySelector('.de-input').value)); }
+      catch(e) { this._showError(e.message); }
+    });
+
+    this._root.querySelector('.de-clear').addEventListener('click', () => {
+      this._root.querySelector('.de-input').value = '';
+      const ctx = this._canvas.getContext('2d');
+      ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
+      this._canvas.width = 0; this._canvas.height = 0;
+      this._root.querySelector('.de-state-list').innerHTML = '<div class="de-empty">Canvas cleared.</div>';
+      this._root.querySelector('.de-canvas-size').textContent = '';
+    });
+
+    this._root.querySelector('.de-realize').addEventListener('click', () => this.realize());
+
+    this._root.querySelector('.de-input').addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); this._root.querySelector('.de-run').click(); }
+    });
+  }
+
+  _showError(msg) {
+    const errorEl  = this._root.querySelector('.de-error');
+    const statusEl = this._root.querySelector('.de-status');
+    errorEl.textContent = msg;
+    errorEl.classList.add('de-error--visible');
+    statusEl.textContent = 'error';
+    statusEl.className   = 'de-status de-status--error';
+  }
+
+  // ── Private: styles ────────────────────────────────────────────────
+
+  _injectStyles() {
+    if (document.getElementById('de-styles')) return;
+    const s = document.createElement('style');
+    s.id = 'de-styles';
+    s.textContent = `
+      .de-root {
+        --de-bg:     #f0f2f5;
+        --de-surf:   #ffffff;
+        --de-inner:  #f6f7f9;
+        --de-border: #e4e7ec;
+        --de-text:   #1a1f2e;
+        --de-muted:  #6b7280;
+        --de-accent: #e37502;
+        --de-acc-h:  #c96800;
+        --de-err:    #dc2626;
+        --de-ok:     #16a34a;
+        --de-mono:   'IBM Plex Mono', monospace;
+        --de-sans:   'IBM Plex Sans', sans-serif;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+        background: var(--de-bg);
+        color: var(--de-text);
+        font-family: var(--de-sans);
+        overflow: hidden;
+      }
+
+      /* Header */
+      .de-header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 0 20px; height: 52px;
+        background: var(--de-surf);
+        border-bottom: 1px solid var(--de-border);
+        flex-shrink: 0;
+      }
+      .de-logo {
+        display: flex; align-items: center; gap: 7px;
+        font-family: var(--de-mono); font-size: 13px;
+        font-weight: 500; color: var(--de-accent); letter-spacing: 0.04em;
+      }
+      .de-version { font-size: 10px; opacity: 0.7; }
+      .de-hdivider { width: 1px; height: 18px; background: var(--de-border); }
+      .de-hint { font-family: var(--de-mono); font-size: 11px; color: var(--de-muted); }
+      .de-spacer { flex: 1; }
+      .de-status {
+        font-family: var(--de-mono); font-size: 11px;
+        padding: 3px 10px; border-radius: 20px;
+        border: 1px solid var(--de-border); color: var(--de-muted);
+        transition: color .2s, border-color .2s;
+      }
+      .de-status--ok    { color: var(--de-ok);  border-color: rgba(22,163,74,.3); }
+      .de-status--error { color: var(--de-err); border-color: rgba(220,38,38,.3); }
+
+      /* Workspace */
+      .de-workspace { display: flex; flex: 1; overflow: hidden; }
+
+      /* Editor pane */
+      .de-editor-pane {
+        width: 360px; flex-shrink: 0;
+        display: flex; flex-direction: column;
+        background: var(--de-surf);
+        border-right: 1px solid var(--de-border);
+      }
+      .de-pane-label {
+        padding: 10px 16px;
+        font-family: var(--de-mono); font-size: 10px; font-weight: 500;
+        letter-spacing: .1em; text-transform: uppercase; color: var(--de-muted);
+        background: #fafbfc; border-bottom: 1px solid var(--de-border);
+        flex-shrink: 0;
+      }
+      .de-input {
+        flex: 1; background: transparent; border: none; outline: none;
+        resize: none; color: var(--de-text);
+        font-family: var(--de-mono); font-size: 12px; line-height: 1.75;
+        padding: 16px; tab-size: 2;
+        scrollbar-width: thin; scrollbar-color: var(--de-border) transparent;
+      }
+      .de-input::-webkit-scrollbar       { width: 4px; }
+      .de-input::-webkit-scrollbar-thumb { background: var(--de-border); border-radius: 4px; }
+
+      .de-error {
+        padding: 0 16px; font-family: var(--de-mono); font-size: 11px;
+        color: var(--de-err); background: rgba(220,38,38,.05);
+        border-top: 1px solid rgba(220,38,38,.15);
+        max-height: 0; overflow: hidden;
+        white-space: pre-wrap; line-height: 1.6;
+        transition: max-height .2s, padding .2s;
+      }
+      .de-error--visible { max-height: 160px; padding: 10px 16px; }
+
+      .de-editor-footer {
+        padding: 10px 12px; border-top: 1px solid var(--de-border);
+        display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+      }
+
+      /* Buttons */
+      .de-btn {
+        font-family: var(--de-mono); font-size: 11px; font-weight: 500;
+        padding: 5px 12px; border-radius: 6px;
+        border: 1px solid var(--de-border);
+        background: var(--de-surf); color: #374151;
+        cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+      }
+      .de-btn:hover { background: var(--de-inner); border-color: var(--de-accent); color: var(--de-accent); }
+      .de-btn--primary { background: var(--de-accent); border-color: var(--de-accent); color: #fff; }
+      .de-btn--primary:hover { background: var(--de-acc-h); border-color: var(--de-acc-h); color: #fff; }
+
+      /* Canvas pane */
+      .de-canvas-pane {
+        flex: 1; display: flex; flex-direction: column;
+        background: var(--de-bg); overflow: hidden;
+      }
+      .de-canvas-bar {
+        display: flex; align-items: center; gap: 8px;
+        padding: 8px 16px; background: var(--de-surf);
+        border-bottom: 1px solid var(--de-border); flex-shrink: 0;
+      }
+      .de-bar-label { font-family: var(--de-mono); font-size: 11px; color: var(--de-muted); }
+      .de-canvas-size { font-family: var(--de-mono); font-size: 10px; color: var(--de-muted); }
+      .de-canvas-scroll {
+        flex: 1;
+        overflow: auto;
+        padding: 32px;
+        scrollbar-width: thin;
+        scrollbar-color: var(--de-border) transparent;
+      }
+      .de-canvas-scroll::-webkit-scrollbar        { width: 8px; height: 8px; }
+      .de-canvas-scroll::-webkit-scrollbar-track  { background: transparent; }
+      .de-canvas-scroll::-webkit-scrollbar-thumb  { background: var(--de-border); border-radius: 4px; }
+      .de-canvas { display: block; }
+
+      /* Response pane */
+      .de-response-pane {
+        width: 240px; flex-shrink: 0;
+        display: flex; flex-direction: column;
+        background: var(--de-surf);
+        border-left: 1px solid var(--de-border);
+        overflow: hidden;
+      }
+      .de-scroll {
+        flex: 1; overflow-y: auto;
+        scrollbar-width: thin; scrollbar-color: var(--de-border) transparent;
+      }
+      .de-scroll::-webkit-scrollbar       { width: 4px; }
+      .de-scroll::-webkit-scrollbar-thumb { background: var(--de-border); border-radius: 4px; }
+      .de-state-list { padding: 10px; }
+
+      .de-empty { padding: 20px 10px; font-family: var(--de-mono); font-size: 11px; color: var(--de-muted); text-align: center; line-height: 1.7; }
+
+      .de-card { border: 1px solid var(--de-border); border-radius: 7px; overflow: hidden; margin-bottom: 8px; }
+      .de-card-head {
+        display: flex; align-items: center; gap: 8px;
+        padding: 6px 10px; background: #fafbfc;
+        border-bottom: 1px solid var(--de-border);
+      }
+      .de-card-id   { font-family: var(--de-mono); font-size: 11px; font-weight: 500; color: var(--de-accent); }
+      .de-card-dims { font-family: var(--de-mono); font-size: 10px; color: var(--de-muted); margin-left: auto; }
+      .de-card-body { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 6px; padding: 6px 10px; }
+      .de-kv { font-family: var(--de-mono); font-size: 10px; color: var(--de-muted); }
+      .de-kv b { color: var(--de-text); font-weight: 500; }
+    `;
+    document.head.appendChild(s);
+  }
+}
+
+// Headless bridge — exposes renderer to Playwright page.evaluate()
+window.__dsl    = new DiagramDSL();
+window.__canvas = document.getElementById('diagram-canvas');
+
+window.__render = function(steps) {
+  try {
+    const result = window.__dsl.render(window.__canvas, steps);
+    return { ok: true, state: result.state };
+  } catch(e) {
+    return { ok: false, error: e.message };
+  }
+};
+
+window.__validate  = function(steps) { return window.__dsl.validate(steps); };
+window.__info      = function()       { return window.__dsl.info(); };
+window.__docs      = function(type)   { return window.__dsl.docs(type || undefined); };
+window.__toDataURL = function()       { return window.__dsl.toDataURL(window.__canvas); };
+</script>
+</body>
+</html>

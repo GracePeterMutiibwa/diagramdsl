@@ -1,0 +1,32 @@
+services:
+
+  diagramdsl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+
+    image: diagramdsl:3.0.0
+    container_name: diagramdsl-server
+
+    # Pass the auth token from your host environment or a .env file.
+    # Never hard-code the token here.
+    environment:
+      DIAGRAMDSL_AUTH_TOKEN: ${DIAGRAMDSL_AUTH_TOKEN}
+      DIAGRAMDSL_HOST:       "0.0.0.0"
+      DIAGRAMDSL_PORT:       "8421"
+
+    ports:
+      - "8421:8421"
+
+    restart: unless-stopped
+
+    # Chromium needs extra shared memory inside Docker
+    shm_size: "256mb"
+
+    healthcheck:
+      test:         ["CMD", "wget", "--quiet", "--spider", "http://localhost:8421/health"]
+      interval:     15s
+      timeout:      5s
+      retries:      3
+      start_period: 10s
